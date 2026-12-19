@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       enable_menuconfig:
-        description: '开启 tmate 临时 SSH 执行 make menuconfig（首次裁剪勾选）'
+        description: '开启 tmate 临时 SSH 执行 make menuconfig（无人值守编译保持不勾选）'
         required: false
-        default: true
+        default: false
         type: boolean
       lan_ip:
         description: '固件默认 LAN 管理 IP（留空则保持上游默认）'
@@ -50,21 +50,47 @@ jobs:
           LAN_IP: ${{ inputs.lan_ip }}
         run: |
           cd openwrt
-          if [ -f ../seed.config ]; then
-            echo "Using repository seed.config"
-            cp ../seed.config .config
+
+          # 1. 加载 padavanonly 上游 mt7981 基底（完整保留闭源 mt_wifi / HNAT / WED）
+          ls -la defconfig/
+          if [ -f defconfig/mt7981-ax3000.config ]; then
+            BASE_CFG="defconfig/mt7981-ax3000.config"
           else
-            ls -la defconfig/
-            BASE_CFG=$(find defconfig -maxdepth 1 -type f -iname "*mt7981*" | sort | head -n 1)
-            if [ -n "$BASE_CFG" ]; then
-              echo "Using upstream base config: $BASE_CFG"
-              cp "$BASE_CFG" .config
-            else
-              echo "::warning::未匹配到 *mt7981* 基底配置，请在 tmate menuconfig 中手动选择机型"
-            fi
+            BASE_CFG=$(find defconfig -maxdepth 1 -type f -iname "*mt7981*" 2>/dev/null | sort | head -n 1 || true)
           fi
+          if [ -z "$BASE_CFG" ]; then
+            echo "::error::未匹配到 *mt7981* 基底配置，请检查上游 defconfig/ 目录"
+            exit 1
+          fi
+          echo "Using upstream base config: $BASE_CFG"
+          cp "$BASE_CFG" .config
+
+          # 2. 展开机型列表并精准锁定 Netcore N30 Pro（排除 H3C NX30 Pro 及其他无关机型）
+          sed -i '/^CONFIG_TARGET_ALL_PROFILES=y/d' .config
+          echo "# CONFIG_TARGET_ALL_PROFILES is not set" >> .config
+          echo "CONFIG_TARGET_MULTI_PROFILE=y" >> .config
           make defconfig
 
+          N30_SYM=$(grep -oE 'CONFIG_TARGET_DEVICE_[^= ]*netcore[^= ]*n30[^= ]*' .config | grep -v '_PACKAGES_' | head -n 1 || true)
+          if [ -z "$N30_SYM" ]; then
+            echo "::error::未匹配到 Netcore N30 Pro，候选机型如下："
+            grep -iE 'CONFIG_TARGET_DEVICE_.*(n30|netcore|netis)' .config | grep -v '_PACKAGES_' || true
+            exit 1
+          fi
+          echo "Locked target device: $N30_SYM"
+
+          sed -i 's/^\(CONFIG_TARGET_DEVICE_[^=]*\)=y/# \1 is not set/' .config
+          echo "${N30_SYM}=y" >> .config
+
+          # 3. 增量叠加仓库根目录的 seed.config（sing-box 底座、监控组件与插件裁剪）
+          if [ -f ../seed.config ]; then
+            echo "Appending repository seed.config overlay"
+            cat ../seed.config >> .config
+          else
+            echo "::warning::仓库根目录未找到 seed.config，将仅使用上游精简后的 N30 Pro 基底配置"
+          fi
+
+          # 4. 校验并替换默认 LAN 管理 IP
           if [ -n "$LAN_IP" ]; then
             if [[ "$LAN_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
               sed -i -E "s/192\.168\.[0-9]{1,3}\.1\b/${LAN_IP}/g" \
@@ -75,6 +101,13 @@ jobs:
               exit 1
             fi
           fi
+
+          # 5. 重新结算依赖并输出编译前自检报告
+          make defconfig
+          echo "=== Pre-build Sanity Check ==="
+          grep -E "^CONFIG_TARGET_DEVICE_.*=y" .config || true
+          grep -E "^CONFIG_PACKAGE_(kmod-tun|kmod-nft-tproxy|kmod-nft-socket|kmod-inet-diag|ip-full|ca-bundle|dnsmasq-full|keepalived|htop|sysstat)=y" .config || true
+          grep -iE "^CONFIG_PACKAGE_.*(mt_wifi|mtwifi|hnat).*=y" .config || true
 
       - name: Interactive menuconfig via tmate (Optional)
         if: ${{ inputs.enable_menuconfig }}
