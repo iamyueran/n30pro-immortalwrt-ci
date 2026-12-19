@@ -1,0 +1,143 @@
+name: Build ImmortalWrt 24.10 (Netcore N30 Pro)
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_menuconfig:
+        description: '开启 tmate 临时 SSH 执行 make menuconfig（首次裁剪勾选）'
+        required: false
+        default: true
+        type: boolean
+      lan_ip:
+        description: '固件默认 LAN 管理 IP（留空则保持上游默认）'
+        required: false
+        default: '192.168.6.1'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # 锁定 Ubuntu 22.04，避免高版本宿主机工具链引发交叉编译兼容性问题
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout personal config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space & install build dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get -y install build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev \
+            file wget libelf-dev zstd xsltproc time
+          sudo apt-get clean
+          df -h
+
+      - name: Clone padavanonly upstream (openwrt-24.10-6.6)
+        run: |
+          git clone --depth=1 -b openwrt-24.10-6.6 \
+            https://github.com/padavanonly/immortalwrt-mt798x-6.6.git openwrt
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load base config & custom tweaks
+        env:
+          LAN_IP: ${{ inputs.lan_ip }}
+        run: |
+          cd openwrt
+          if [ -f ../seed.config ]; then
+            echo "Using repository seed.config"
+            cp ../seed.config .config
+          else
+            ls -la defconfig/
+            BASE_CFG=$(find defconfig -maxdepth 1 -type f -iname "*mt7981*" | sort | head -n 1)
+            if [ -n "$BASE_CFG" ]; then
+              echo "Using upstream base config: $BASE_CFG"
+              cp "$BASE_CFG" .config
+            else
+              echo "::warning::未匹配到 *mt7981* 基底配置，请在 tmate menuconfig 中手动选择机型"
+            fi
+          fi
+          make defconfig
+
+          if [ -n "$LAN_IP" ]; then
+            if [[ "$LAN_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+              sed -i -E "s/192\.168\.[0-9]{1,3}\.1\b/${LAN_IP}/g" \
+                package/base-files/files/bin/config_generate
+              grep -n "$LAN_IP" package/base-files/files/bin/config_generate || true
+            else
+              echo "::error::lan_ip 格式无效: $LAN_IP"
+              exit 1
+            fi
+          fi
+
+      - name: Interactive menuconfig via tmate (Optional)
+        if: ${{ inputs.enable_menuconfig }}
+        uses: mxschmitt/action-tmate@v3
+        timeout-minutes: 30
+        with:
+          limit-access-to-actor: true
+
+      - name: Download dl packages
+        run: |
+          cd openwrt
+          make defconfig
+          make download -j8
+          BAD_FILES=$(find dl -type f -size -1024c)
+          if [ -n "$BAD_FILES" ]; then
+            echo "Removing incomplete files in dl/ and retrying:"
+            echo "$BAD_FILES"
+            find dl -type f -size -1024c -delete
+            make download -j1 V=s
+          fi
+
+      - name: Compile firmware
+        run: |
+          cd openwrt
+          echo "=== CPU cores: $(nproc) ==="
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect N30 Pro firmware & checksums
+        run: |
+          mkdir -p release_out
+          find openwrt/bin/targets/mediatek/ -type f -iname "*n30*" -exec cp {} release_out/ \;
+          if [ -z "$(ls -A release_out/)" ]; then
+            echo "::error::未生成包含 n30 的固件文件，请检查 .config 是否勾选了 Netcore N30 Pro"
+            ls -la openwrt/bin/targets/mediatek/filogic/ || true
+            exit 1
+          fi
+          cp openwrt/.config release_out/full.config
+          (cd openwrt && ./scripts/diffconfig.sh > ../release_out/seed.config)
+          (cd release_out && sha256sum * > ../sha256sums.txt)
+          mv sha256sums.txt release_out/
+          ls -lh release_out/
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-24.10-N30Pro
+          path: release_out/
+          retention-days: 14
+
+      - name: Backup config on build failure
+        if: failure()
+        run: |
+          if [ -f openwrt/.config ]; then
+            mkdir -p config_backup
+            cp openwrt/.config config_backup/full.config
+            (cd openwrt && ./scripts/diffconfig.sh > ../config_backup/seed.config)
+          fi
+
+      - name: Upload config backup on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-N30Pro-config-backup
+          path: config_backup/
+          if-no-files-found: ignore
+          retention-days: 7
