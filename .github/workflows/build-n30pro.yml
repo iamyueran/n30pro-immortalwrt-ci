@@ -108,6 +108,13 @@ jobs:
           grep -E "^CONFIG_TARGET_DEVICE_.*=y" .config || true
           grep -E "^CONFIG_PACKAGE_(kmod-tun|kmod-nft-tproxy|kmod-nft-socket|kmod-inet-diag|ip-full|ca-bundle|dnsmasq-full|keepalived|htop|sysstat)=y" .config || true
           grep -iE "^CONFIG_PACKAGE_.*(mt_wifi|mtwifi|hnat).*=y" .config || true
+          for pair in "tcpdump:tcpdump-mini" "dnsmasq:dnsmasq-full" "ip-tiny:ip-full"; do
+            p1=${pair%%:*}; p2=${pair##*:}
+            if grep -q "^CONFIG_PACKAGE_${p1}=y" .config && grep -q "^CONFIG_PACKAGE_${p2}=y" .config; then
+              echo "::error::检测到互斥包冲突：$p1 与 $p2 同时被启用，已提前终止编译"
+              exit 1
+            fi
+          done
 
       - name: Interactive menuconfig via tmate (Optional)
         if: ${{ inputs.enable_menuconfig }}
